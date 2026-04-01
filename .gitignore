@@ -1,0 +1,51 @@
+# Node modules
+node_modules/
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+logs/
+*.log
+
+# Environment variables
+.env
+.env.local
+creds.json
+.env.*.local
+
+# Build output
+dist/
+build/
+public/build/
+.next/
+out/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp
+*.temp
+*.cache
+.cache/
+*.swp
+
+# Prisma
+prisma/*.db
+prisma/migrations/
+
+# Local database files
+*.sqlite
+*.db
+
+# Generated files
+coverage/
+
+# TypeScript
+*.tsbuildinfo
+
