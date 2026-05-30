@@ -1,5 +1,84 @@
 const { google } = require("googleapis");
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MS_PER_HOUR = 60 * 60 * 1000;
+const LOOKBACK_DAYS = 14;
+const MMOL_L_TO_MG_DL = 18.0182;
+
+const getValueNumber = (value = {}) => {
+  const raw = value.fpVal ?? value.intVal;
+  const number = Number(raw);
+  return Number.isFinite(number) ? number : 0;
+};
+
+const getPointValues = (point = {}) => (point.value || []).map(getValueNumber);
+
+const getPointTotal = (points = []) =>
+  points.reduce((sum, point) => sum + getValueNumber(point.value?.[0]), 0);
+
+const getSummaryAverage = (point = {}) => getPointValues(point)[0] || 0;
+
+const roundTo = (value, decimals = 0) => {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  const factor = 10 ** decimals;
+  return Math.round(number * factor) / factor;
+};
+
+const timeToMillis = (time) => {
+  const value = Number(time || 0);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return String(Math.trunc(value)).length > 13 ? value / 1e6 : value;
+};
+
+const getDurationHours = (point = {}) => {
+  const start = timeToMillis(point.startTimeNanos || point.startTimeMillis);
+  const end = timeToMillis(point.endTimeNanos || point.endTimeMillis);
+  const diff = end - start;
+  return diff > 0 ? diff / MS_PER_HOUR : 0;
+};
+
+const getDataType = (dataset = {}) =>
+  dataset.dataTypeName || dataset.dataSourceId || "";
+
+const createEmptyEntry = (date) => ({
+  date,
+  step_count: 0,
+  calories_burned: 0,
+  distance_km: 0,
+  active_minutes: 0,
+
+  heart_rate: 0,
+  blood_pressure: [],
+  glucose_level: 0,
+  oxygen_saturation: 0,
+
+  weight: 0,
+  height_in_cms: 0,
+  body_fat_in_percent: 0,
+
+  sleep_hours: 0,
+  menstrual_cycle_start: "",
+  water_intake_liters: 0,
+});
+
+const finalizeEntry = (entry) => ({
+  ...entry,
+  step_count: Math.round(entry.step_count),
+  calories_burned: Math.round(entry.calories_burned),
+  distance_km: roundTo(entry.distance_km, 2),
+  active_minutes: Math.round(entry.active_minutes),
+  heart_rate: Math.round(entry.heart_rate),
+  blood_pressure: entry.blood_pressure.map((value) => Math.round(value)),
+  glucose_level: Math.round(entry.glucose_level),
+  oxygen_saturation: roundTo(entry.oxygen_saturation, 1),
+  weight: roundTo(entry.weight, 1),
+  height_in_cms: Math.round(entry.height_in_cms),
+  body_fat_in_percent: roundTo(entry.body_fat_in_percent, 1),
+  sleep_hours: roundTo(entry.sleep_hours, 1),
+  water_intake_liters: roundTo(entry.water_intake_liters, 2),
+});
+
 exports.getUserProfile = async (auth) => {
   const service = google.people({ version: "v1", auth });
   const profile = await service.people.get({
@@ -11,158 +90,92 @@ exports.getUserProfile = async (auth) => {
   const url = profile.data.photos[0].url;
   let userID = profile.data.resourceName;
   userID = parseInt(userID.replace("people/", ""), 10);
-  
+
   return { displayName, profilePhotoUrl: url, userID };
 };
 
 exports.fetchAndParseFitnessData = async (auth) => {
   const fitness = google.fitness({ version: "v1", auth });
 
-  // --- FIX STARTS HERE ---
-  // 1. Get the current date
   const today = new Date();
-  
-  // 2. Reset hours, minutes, seconds to Midnight (00:00:00)
   today.setHours(0, 0, 0, 0);
 
-  const sevenDaysInMillis = 14 * 24 * 60 * 60 * 1000;
-  
-  // 3. Calculate start time relative to Midnight, not Date.now()
-  const startTimeMillis = today.getTime() - sevenDaysInMillis; 
-  const endTimeMillis = today.getTime() + 24 * 60 * 60 * 1000; 
-  // --- FIX ENDS HERE ---
+  const startTimeMillis = today.getTime() - LOOKBACK_DAYS * DAY_MS;
+  const endTimeMillis = today.getTime() + DAY_MS;
 
   const response = await fitness.users.dataset.aggregate({
     userId: "me",
     requestBody: {
       aggregateBy: [
-        // --- ACTIVITY ---
         { dataTypeName: "com.google.step_count.delta" },
-        { dataTypeName: "com.google.calories.expended" }, // NEW
-        { dataTypeName: "com.google.distance.delta" }, // NEW
-        { dataTypeName: "com.google.active_minutes" }, // NEW
-        
-        // --- VITALS ---
+        { dataTypeName: "com.google.calories.expended" },
+        { dataTypeName: "com.google.distance.delta" },
+        { dataTypeName: "com.google.active_minutes" },
         { dataTypeName: "com.google.heart_rate.bpm" },
         { dataTypeName: "com.google.blood_pressure" },
         { dataTypeName: "com.google.blood_glucose" },
-        { dataTypeName: "com.google.oxygen_saturation" }, // NEW
-        // { dataTypeName: "com.google.body.temperature" }, // NEW
-
-        // --- BODY ---
+        { dataTypeName: "com.google.oxygen_saturation" },
         { dataTypeName: "com.google.weight" },
         { dataTypeName: "com.google.height" },
         { dataTypeName: "com.google.body.fat.percentage" },
-        
-        // --- SLEEP & REPRO ---
         { dataTypeName: "com.google.sleep.segment" },
         { dataTypeName: "com.google.menstruation" },
-        
-        // --- NUTRITION ---
-        { dataTypeName: "com.google.hydration" }, // NEW
+        { dataTypeName: "com.google.hydration" },
       ],
-      bucketByTime: { durationMillis: 86400000 }, // 24-hour buckets aligned to midnight
+      bucketByTime: { durationMillis: DAY_MS },
       startTimeMillis,
       endTimeMillis,
     },
   });
 
-  const fitnessData = response.data.bucket;
-  const formattedData = [];
+  return (response.data.bucket || []).map((bucket) => {
+    const date = new Date(Number(bucket.startTimeMillis)).toDateString();
+    const entry = createEmptyEntry(date);
 
-  fitnessData.map((data) => {
-    const date = new Date(parseInt(data.startTimeMillis));
-    const formattedDate = date.toDateString();
+    (bucket.dataset || []).forEach((dataset) => {
+      const points = dataset.point || [];
 
-    const formattedEntry = {
-      date: formattedDate,
-      step_count: 0,
-      calories_burned: 0,
-      distance_km: 0,
-      active_minutes: 0,
-      
-      heart_rate: 0,
-      blood_pressure: [], // [systolic, diastolic]
-      glucose_level: 0,
-      oxygen_saturation: 0,
-      
-      weight: 0,
-      height_in_cms: 0,
-      body_fat_in_percent: 0,
-      
-      sleep_hours: 0,
-      menstrual_cycle_start: "",
-      water_intake_liters: 0
-    };
+      if (points.length === 0) return;
 
+      const firstPoint = points[0];
+      const values = getPointValues(firstPoint);
+      const typeName = getDataType(dataset);
 
-    const datasetMap = data.dataset;
-    datasetMap.map((mydataset) => {
-      const point = mydataset.point;
-      if (point && point.length > 0) {
-        const value = point[0].value;
-        switch (mydataset.dataSourceId) {
-          case "derived:com.google.step_count.delta:com.google.android.gms:aggregated":
-            formattedEntry.step_count = value[0]?.intVal || 0;
-            break;
-          case "derived:com.google.blood_glucose.summary:com.google.android.gms:aggregated":
-            let glucoseLevel = 0;
-            if (mydataset.point[0]?.value?.length > 0) {
-                mydataset.point[0].value.map((data) => {
-                    if (data.fpVal) glucoseLevel = data.fpVal * 10;
-                });
-            }
-            formattedEntry.glucose_level = glucoseLevel;
-            break;
-          case "derived:com.google.blood_pressure.summary:com.google.android.gms:aggregated":
-            let finalData = [0, 0];
-            const BParray = mydataset.point[0]?.value;
-            if (BParray && BParray.length > 0) {
-                BParray.map((data) => {
-                    if (data.fpVal) {
-                        if (data.fpVal > 100) finalData[0] = data.fpVal;
-                        else if (data.fpVal < 100) finalData[1] = data.fpVal;
-                    }
-                });
-            }
-            formattedEntry.blood_pressure = finalData;
-            break;
-          case "derived:com.google.heart_rate.summary:com.google.android.gms:aggregated":
-            let heartData = 0;
-            const heartArray = mydataset.point[0]?.value;
-            if (heartArray && heartArray.length > 0) {
-                heartArray.map((data) => {
-                    if (data.fpVal) heartData = data.fpVal;
-                });
-            }
-            formattedEntry.heart_rate = heartData;
-            break;
-          case "derived:com.google.weight.summary:com.google.android.gms:aggregated":
-            formattedEntry.weight = value[0]?.fpVal || 0;
-            break;
-          case "derived:com.google.height.summary:com.google.android.gms:aggregated":
-            formattedEntry.height_in_cms = value[0]?.fpVal * 100 || 0;
-            break;
-          case "derived:com.google.sleep.segment:com.google.android.gms:merged":
-            formattedEntry.sleep_hours = mydataset.point[0]?.value || 0;
-            break;
-          case "derived:com.google.body.fat.percentage.summary:com.google.android.gms:aggregated":
-            let bodyFat = 0;
-            if (mydataset.point[0]?.value?.length > 0) {
-                bodyFat = mydataset.point[0].value[0].fpVal;
-            }
-            formattedEntry.body_fat_in_percent = bodyFat;
-            break;
-          case "derived:com.google.menstruation:com.google.android.gms:aggregated":
-            formattedEntry.menstrual_cycle_start = mydataset.point[0]?.value[0]?.intVal || 0;
-            break;
-          default:
-            break;
-        }
+      if (typeName.includes("step_count")) {
+        entry.step_count += getPointTotal(points);
+      } else if (typeName.includes("calories.expended")) {
+        entry.calories_burned += getPointTotal(points);
+      } else if (typeName.includes("distance.delta")) {
+        entry.distance_km += getPointTotal(points) / 1000;
+      } else if (typeName.includes("active_minutes")) {
+        entry.active_minutes += getPointTotal(points);
+      } else if (typeName.includes("heart_rate")) {
+        entry.heart_rate = getSummaryAverage(firstPoint);
+      } else if (typeName.includes("oxygen_saturation")) {
+        const average = getSummaryAverage(firstPoint);
+        entry.oxygen_saturation = average > 1 ? average : average * 100;
+      } else if (typeName.includes("blood_pressure")) {
+        const averageSystolic = values[0] || 0;
+        const averageDiastolic = values[3] || 0;
+        entry.blood_pressure =
+          averageSystolic && averageDiastolic ? [averageSystolic, averageDiastolic] : [];
+      } else if (typeName.includes("blood_glucose")) {
+        entry.glucose_level = getSummaryAverage(firstPoint) * MMOL_L_TO_MG_DL;
+      } else if (typeName.includes("weight")) {
+        entry.weight = getSummaryAverage(firstPoint);
+      } else if (typeName.includes("height")) {
+        entry.height_in_cms = getSummaryAverage(firstPoint) * 100;
+      } else if (typeName.includes("sleep.segment")) {
+        entry.sleep_hours += points.reduce((sum, point) => sum + getDurationHours(point), 0);
+      } else if (typeName.includes("body.fat.percentage")) {
+        entry.body_fat_in_percent = getSummaryAverage(firstPoint);
+      } else if (typeName.includes("menstruation")) {
+        entry.menstrual_cycle_start = values[0] || "";
+      } else if (typeName.includes("hydration")) {
+        entry.water_intake_liters += getPointTotal(points);
       }
     });
-    formattedData.push(formattedEntry);
+
+    return finalizeEntry(entry);
   });
-  
-  return formattedData;
 };
